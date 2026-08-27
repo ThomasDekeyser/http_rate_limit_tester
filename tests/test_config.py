@@ -25,6 +25,19 @@ class ParseHeaderTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_header(": value")
 
+    def test_rejects_newline_in_value(self):
+        with self.assertRaises(ValueError):
+            parse_header("Authorization: Bearer abc\ndef")
+
+    def test_rejects_carriage_return_in_value(self):
+        with self.assertRaises(ValueError):
+            parse_header("Authorization: Bearer abc\rdef")
+
+    def test_illegal_value_error_does_not_echo_the_value(self):
+        with self.assertRaises(ValueError) as caught:
+            parse_header("Authorization: Bearer supersecret\nevil")
+        self.assertNotIn("supersecret", str(caught.exception))
+
 
 class ConfigDefaultTests(unittest.TestCase):
     def test_defaults_match_spec(self):

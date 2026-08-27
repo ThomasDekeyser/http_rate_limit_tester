@@ -79,7 +79,7 @@ class VerdictTests(unittest.TestCase):
         verdict = render_verdict(make_result())
         self.assertIn("41.0", verdict)
         self.assertIn("36.9", verdict)
-        self.assertIn("converged", verdict.lower())
+        self.assertIn("Result                Converged", verdict)
 
     def test_no_limit_found(self):
         verdict = render_verdict(make_result(
@@ -111,6 +111,13 @@ class VerdictTests(unittest.TestCase):
         # disappears from the verdict again.
         verdict = render_verdict(make_result(total_completed=3, total_other=1))
         self.assertIn("other 1", verdict)
+
+    def test_fatal_message_is_scrubbed_of_header_values(self):
+        verdict = render_verdict(make_result(
+            stop_reason=StopReason.FATAL_CONFIG,
+            fatal_message="ValueError: Invalid header value 'Bearer supersecret'"))
+        self.assertNotIn("supersecret", verdict)
+        self.assertIn("<redacted>", verdict)
 
 
 class CsvTests(unittest.TestCase):

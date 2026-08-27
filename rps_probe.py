@@ -17,6 +17,7 @@ import enum
 import http.client
 import math
 import queue
+import re
 import statistics
 import sys
 import threading
@@ -59,15 +60,39 @@ class ProbeConfig:
     quiet: bool = False
 
 
+# CR, LF and NUL cannot appear in an HTTP header. Rejecting them early matters
+# for more than protocol correctness: http.client's own error message embeds the
+# offending value, and that string would otherwise travel into a transport-error
+# Outcome, then into the fatal-config diagnosis, then to stdout.
+_ILLEGAL_HEADER_CHARS = re.compile(r"[\r\n\x00]")
+
+
 def parse_header(raw: str) -> tuple[str, str]:
-    """Parse a 'Name: value' header argument."""
+    """Parse a 'Name: value' header argument.
+
+    No error raised here echoes the offending text: these messages reach stderr
+    via parser.error, and the text may be a credential.
+    """
     name, sep, value = raw.partition(":")
     if not sep:
-        raise ValueError(f"header must be 'Name: value', got {raw!r}")
+        raise ValueError(
+            "header must be in 'Name: value' form, but no colon was found "
+            "(the argument is not echoed here in case it is a credential)")
     name = name.strip()
     if not name:
-        raise ValueError(f"header name must not be empty, got {raw!r}")
-    return name, value.strip()
+        raise ValueError("header name must not be empty")
+    if _ILLEGAL_HEADER_CHARS.search(name):
+        raise ValueError(
+            "a header name contains a carriage return, newline or NUL and "
+            "cannot be sent (the text is not echoed here in case it is a "
+            "credential)")
+    value = value.strip()
+    if _ILLEGAL_HEADER_CHARS.search(value):
+        raise ValueError(
+            f"the value for header {name!r} contains a carriage return, "
+            "newline or NUL and cannot be sent (the value is not echoed here "
+            "because it may be a credential)")
+    return name, value
 
 
 def validate_config(cfg: ProbeConfig) -> None:
@@ -846,6 +871,20 @@ _TABLE_HEADER = ("interval  target  sent  done   2xx  429  err  "
                  "p50ms  p95ms  action")
 
 
+def scrub_header_values(text: str, headers: tuple[tuple[str, str], ...]) -> str:
+    """Replace any configured header value found in `text` with a placeholder.
+
+    A backstop for the display layer: `fatal_message` is assembled from
+    exception strings, and libraries do embed offending header values in them.
+    Layer-1 validation closes the known route, but this makes the rendering
+    layer safe by construction rather than by assumption.
+    """
+    for _, value in headers:
+        if value:
+            text = text.replace(value, "<redacted>")
+    return text
+
+
 def render_table(result: ProbeResult) -> str:
     lines = [_TABLE_HEADER]
     for stats, decision in result.intervals:
@@ -865,7 +904,8 @@ def render_verdict(result: ProbeResult) -> str:
     lines.append(f"  Stop reason           {result.stop_reason.value}")
 
     if result.stop_reason is StopReason.FATAL_CONFIG:
-        lines.append(f"  Diagnosis             {result.fatal_message}")
+        lines.append("  Diagnosis             " + scrub_header_values(
+            result.fatal_message or "", result.config.headers))
     elif result.ceiling is None:
         lines.append(f"  No rate limit found below {result.config.max_rate:.1f} rps "
                      "— raise --max-rate to keep looking")
