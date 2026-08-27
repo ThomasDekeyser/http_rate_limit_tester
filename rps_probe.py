@@ -501,6 +501,7 @@ class Worker(threading.Thread):
         self.result_q = result_q
         self.conn: http.client.HTTPConnection | None = None
         self.connections_opened = 0
+        self._conn_unused = False
 
     def run(self) -> None:
         while True:
@@ -514,14 +515,18 @@ class Worker(threading.Thread):
         if self.conn is None:
             try:
                 self.conn = self.target.connect()
-                self.connections_opened += 1
             except Exception as exc:
                 self.conn = None
                 return Outcome(status=None, latency=0.0,
                                error=f"{type(exc).__name__}: {exc}")
+            self._conn_unused = True
         outcome = self.target.issue(self.conn)
         if outcome.is_transport_error:
             self._reset()  # a broken connection cannot be reused
+        elif self._conn_unused:
+            # The response proves the server actually accepted this connection.
+            self.connections_opened += 1
+            self._conn_unused = False
         return outcome
 
     def _reset(self) -> None:
@@ -531,6 +536,7 @@ class Worker(threading.Thread):
             except Exception:
                 pass
         self.conn = None
+        self._conn_unused = False
 
 
 class ThreadedTransport:
@@ -582,6 +588,18 @@ class ThreadedTransport:
         return sum(w.connections_opened for w in self.workers)
 
     def stop(self) -> None:
+        """Abandon un-started work, then shut every worker down.
+
+        Purging first is what bounds shutdown: _STOP is FIFO-queued behind
+        pending items, so without this a backlogged worker would have to drain
+        its whole queue before seeing the sentinel — and it would keep sending
+        requests after the run had already ended.
+        """
+        while True:
+            try:
+                self.work_q.get_nowait()
+            except queue.Empty:
+                break
         for _ in self.workers:
             self.work_q.put(_STOP)
         for worker in self.workers:

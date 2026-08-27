@@ -146,6 +146,35 @@ class ThreadedTransportTests(unittest.TestCase):
         self.assertEqual(len(outcomes), 4)
         self.assertTrue(all(o.is_transport_error for o in outcomes))
 
+    def test_connections_opened_counts_only_accepted_connections(self):
+        with running_server(mode="unlimited") as (url, _state):
+            pass  # server closed; every attempt will fail at the handshake
+        transport = ThreadedTransport(Target.from_config(
+            ProbeConfig(url=url, timeout=1.0)), size=2)
+        transport.start()
+        try:
+            for _ in range(4):
+                transport.submit()
+            outcomes = drain(transport, 4)
+        finally:
+            transport.stop()
+        self.assertTrue(all(o.is_transport_error for o in outcomes))
+        self.assertEqual(transport.connections_opened, 0)
+
+    def test_stop_abandons_queued_work(self):
+        with running_server(mode="unlimited") as (url, state):
+            transport = ThreadedTransport(Target.from_config(
+                ProbeConfig(url=url, timeout=5.0)), size=1)
+            transport.start()
+            for _ in range(50):
+                transport.submit()
+            transport.stop()
+            settled = state.requests
+        self.assertLess(settled, 50)
+        self.assertEqual(transport.backlog(), 0)
+        for worker in transport.workers:
+            self.assertFalse(worker.is_alive())
+
 
 if __name__ == "__main__":
     unittest.main()
