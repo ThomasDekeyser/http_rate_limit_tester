@@ -604,3 +604,56 @@ class ThreadedTransport:
             self.work_q.put(_STOP)
         for worker in self.workers:
             worker.join(timeout=self.target.timeout + 2.0)
+
+
+class Scheduler:
+    """Paces sends at a target rate and reports what completed in the window.
+
+    Clock and sleep are injected so the pacing logic can be tested on virtual
+    time instead of real seconds.
+    """
+
+    def __init__(self, transport, clock=time.monotonic, sleep=time.sleep) -> None:
+        self.transport = transport
+        self.clock = clock
+        self.sleep = sleep
+
+    def run_interval(self, index: int, rate: float, duration: float) -> IntervalStats:
+        count = max(1, int(round(rate * duration)))
+        gap = duration / count
+        started = self.clock()
+        for slot in range(count):
+            due = started + slot * gap
+            delay = due - self.clock()
+            if delay > 0:
+                self.sleep(delay)
+            self.transport.submit()
+        remaining = (started + duration) - self.clock()
+        if remaining > 0:
+            self.sleep(remaining)
+        return IntervalStats(
+            index=index,
+            target_rate=rate,
+            sent=count,
+            outcomes=tuple(self.transport.poll()),
+            backlog=self.transport.backlog(),
+        )
+
+    def drain(self, timeout: float) -> list[Outcome]:
+        """Wait out in-flight requests at end of run, up to `timeout`."""
+        collected: list[Outcome] = []
+        deadline = self.clock() + timeout
+        while self.transport.outstanding() > 0:
+            collected.extend(self.transport.poll())
+            if self.transport.outstanding() <= 0:
+                break
+            remaining = deadline - self.clock()
+            # Explicit epsilon break: comparing clock() < deadline instead lets
+            # float accumulation of the 0.05 sleeps leave a ~1e-13 residue, and
+            # the loop then advances the clock 1e-13 at a time — effectively
+            # forever under a virtual clock.
+            if remaining <= 1e-9:
+                break
+            self.sleep(min(0.05, remaining))
+        collected.extend(self.transport.poll())
+        return collected
