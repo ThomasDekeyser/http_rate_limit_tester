@@ -14,6 +14,7 @@ import datetime
 import email.utils
 import enum
 import math
+import statistics
 import sys
 import urllib.parse
 
@@ -327,3 +328,106 @@ class Decision:
     action: Action
     pause: float = 0.0
     converged: bool = False
+
+
+class Phase(enum.Enum):
+    SLOW_START = "slow_start"
+    AIMD = "aimd"
+
+
+class RateController:
+    """Pure AIMD rate logic. No I/O, no clock — fully deterministic.
+
+    Slow start doubles the rate every clean interval so a high limit is found
+    quickly. The first pushback switches to additive-increase /
+    multiplicative-decrease, which is what actually converges.
+
+    A peak is the target rate in effect when the server threw pushback, and the
+    reported ceiling is the mean of the most recent `convergence_peaks` of them.
+    Only genuine throttles (429/503) contribute a peak: an error-driven cut
+    lowers the rate but must not be reported as a discovered rate limit.
+    """
+
+    def __init__(self, config: ProbeConfig) -> None:
+        self.config = config
+        self.rate = self._clamp(config.start_rate)
+        self.phase = Phase.SLOW_START
+        self.peaks: list[float] = []
+        self.alpha: float | None = None
+        self.first_throttle_rate: float | None = None
+        self.pauses: list[float] = []
+        self.error_cuts = 0
+
+    def observe(self, stats: IntervalStats) -> Decision:
+        if stats.completed == 0:
+            # Everything is still in flight; increasing now would be blind.
+            return Decision(self.rate, Action.HOLD, 0.0, self._converged())
+
+        throttled = bool(stats.throttles)
+        errored = stats.error_fraction > self.config.error_threshold
+
+        if throttled or errored:
+            if throttled:
+                self.peaks.append(stats.target_rate)
+            else:
+                self.error_cuts += 1
+            self._enter_aimd(stats.target_rate, throttled)
+            self.rate = self._clamp(self.rate * self.config.beta)
+            pause = 0.0
+            if throttled and stats.max_retry_after is not None:
+                pause = min(stats.max_retry_after, self.config.max_retry_after)
+                if pause > 0:
+                    self.pauses.append(pause)
+            action = Action.THROTTLE_CUT if throttled else Action.ERROR_CUT
+            return Decision(self.rate, action, pause, self._converged())
+
+        if self.phase is Phase.SLOW_START:
+            self.rate = self._clamp(self.rate * 2.0)
+            return Decision(self.rate, Action.SLOW_START, 0.0, self._converged())
+
+        self.rate = self._clamp(self.rate + (self.alpha or 1.0))
+        return Decision(self.rate, Action.INCREASE, 0.0, self._converged())
+
+    def ceiling(self) -> float | None:
+        """Mean of the most recent peaks — the observed rate limit."""
+        window = self._window()
+        if not window:
+            return None
+        return sum(window) / len(window)
+
+    def ceiling_sd(self) -> float:
+        window = self._window()
+        if len(window) < 2:
+            return 0.0
+        return statistics.pstdev(window)
+
+    def recommended(self) -> float | None:
+        """The ceiling discounted by the safety factor — the number to configure."""
+        observed = self.ceiling()
+        if observed is None:
+            return None
+        return observed * self.config.safety_factor
+
+    def _enter_aimd(self, throttle_rate: float, throttled: bool) -> None:
+        if self.phase is Phase.AIMD:
+            return
+        self.phase = Phase.AIMD
+        self.alpha = max(1.0, self.config.alpha_fraction * throttle_rate)
+        if throttled:
+            self.first_throttle_rate = throttle_rate
+
+    def _window(self) -> list[float]:
+        return self.peaks[-self.config.convergence_peaks:]
+
+    def _converged(self) -> bool:
+        window = self._window()
+        if len(window) < self.config.convergence_peaks:
+            return False
+        mean = sum(window) / len(window)
+        if mean <= 0:
+            return False
+        return all(abs(peak - mean) <= self.config.tolerance * mean
+                   for peak in window)
+
+    def _clamp(self, rate: float) -> float:
+        return max(self.config.min_rate, min(self.config.max_rate, rate))
