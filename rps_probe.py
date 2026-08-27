@@ -10,6 +10,10 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import datetime
+import email.utils
+import enum
+import math
 import sys
 import urllib.parse
 
@@ -174,3 +178,152 @@ def config_from_args(args: argparse.Namespace) -> ProbeConfig:
         csv_path=args.csv_path,
         quiet=args.quiet,
     )
+
+
+THROTTLE_STATUSES = frozenset({429, 503})
+FATAL_STATUSES = frozenset({401, 403, 404})
+
+
+def percentile(values: list[float], p: float) -> float:
+    """Linear-interpolated percentile. p is a fraction in [0, 1]."""
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    k = (len(ordered) - 1) * p
+    low = math.floor(k)
+    high = math.ceil(k)
+    if low == high:
+        return ordered[int(k)]
+    return ordered[low] * (high - k) + ordered[high] * (k - low)
+
+
+def parse_retry_after(value: str | None) -> float | None:
+    """Parse a Retry-After header into seconds from now.
+
+    Accepts both the delta-seconds and HTTP-date forms. Returns None if the
+    header is absent or unparseable, and never returns a negative delay.
+    """
+    if value is None:
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        when = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    return max(0.0, (when - now).total_seconds())
+
+
+@dataclasses.dataclass(frozen=True)
+class Outcome:
+    """The result of exactly one request. status is None for transport errors."""
+
+    status: int | None
+    latency: float
+    retry_after: float | None = None
+    error: str | None = None
+
+    @property
+    def is_success(self) -> bool:
+        return self.status is not None and 200 <= self.status < 300
+
+    @property
+    def is_throttle(self) -> bool:
+        return self.status in THROTTLE_STATUSES
+
+    @property
+    def is_server_error(self) -> bool:
+        return (self.status is not None
+                and self.status >= 500
+                and self.status not in THROTTLE_STATUSES)
+
+    @property
+    def is_transport_error(self) -> bool:
+        return self.status is None
+
+    @property
+    def is_fatal_config(self) -> bool:
+        return self.status in FATAL_STATUSES
+
+
+@dataclasses.dataclass(frozen=True)
+class IntervalStats:
+    """What happened during one control interval.
+
+    Outcomes are attributed to the interval in which they *completed*, per the
+    spec, so `completed` need not equal `sent`.
+    """
+
+    index: int
+    target_rate: float
+    sent: int
+    outcomes: tuple[Outcome, ...]
+    backlog: int
+
+    @property
+    def completed(self) -> int:
+        return len(self.outcomes)
+
+    @property
+    def successes(self) -> int:
+        return sum(1 for o in self.outcomes if o.is_success)
+
+    @property
+    def throttles(self) -> list[Outcome]:
+        return [o for o in self.outcomes if o.is_throttle]
+
+    @property
+    def server_errors(self) -> int:
+        return sum(1 for o in self.outcomes if o.is_server_error)
+
+    @property
+    def transport_errors(self) -> int:
+        return sum(1 for o in self.outcomes if o.is_transport_error)
+
+    @property
+    def error_fraction(self) -> float:
+        """Share of the interval that failed for reasons other than throttling."""
+        if not self.outcomes:
+            return 0.0
+        return (self.server_errors + self.transport_errors) / len(self.outcomes)
+
+    @property
+    def max_retry_after(self) -> float | None:
+        waits = [o.retry_after for o in self.throttles if o.retry_after is not None]
+        return max(waits) if waits else None
+
+    def latency_ms(self, p: float) -> float:
+        latencies = [o.latency for o in self.outcomes if not o.is_transport_error]
+        return percentile(latencies, p) * 1000.0
+
+
+class Action(enum.Enum):
+    """What the controller did at an interval boundary."""
+
+    SLOW_START = "slow-start x2"
+    INCREASE = "increase +alpha"
+    THROTTLE_CUT = "throttle -> cut"
+    ERROR_CUT = "errors -> cut"
+    HOLD = "hold (no completions)"
+
+
+@dataclasses.dataclass(frozen=True)
+class Decision:
+    """The controller's output for one interval."""
+
+    rate: float
+    action: Action
+    pause: float = 0.0
+    converged: bool = False
