@@ -9,6 +9,7 @@ Only point this at endpoints you are authorized to load-test.
 from __future__ import annotations
 
 import argparse
+import csv
 import dataclasses
 import datetime
 import email.utils
@@ -823,3 +824,137 @@ class Probe:
                             sorted(statuses.items(), key=lambda kv: -kv[1]))
         return ("every request failed before any rate limit was observed "
                 f"({summary}) — check the URL, method, and auth headers")
+
+
+def redact_headers(headers: tuple[tuple[str, str], ...]) -> str:
+    if not headers:
+        return "none"
+    return ", ".join(f"{name}: <redacted>" for name, _ in headers)
+
+
+def render_banner(config: ProbeConfig) -> str:
+    return (
+        f"rps_probe -> {config.method} {config.url}\n"
+        f"            cap {config.max_rate:.1f} rps, budget "
+        f"{config.max_requests} requests / {config.max_seconds:.0f}s, "
+        f"{config.max_concurrency} workers\n"
+        f"            headers: {redact_headers(config.headers)}\n"
+    )
+
+
+_TABLE_HEADER = ("interval  target  sent  done   2xx  429  err  "
+                 "p50ms  p95ms  action")
+
+
+def render_table(result: ProbeResult) -> str:
+    lines = [_TABLE_HEADER]
+    for stats, decision in result.intervals:
+        errors = stats.server_errors + stats.transport_errors
+        lines.append(
+            f"{stats.index:>8}  {stats.target_rate:>6.1f}  {stats.sent:>4}  "
+            f"{stats.completed:>4}  {stats.successes:>4}  "
+            f"{len(stats.throttles):>3}  {errors:>3}  "
+            f"{stats.latency_ms(0.50):>5.0f}  {stats.latency_ms(0.95):>5.0f}  "
+            f"{decision.action.value}"
+        )
+    return "\n".join(lines)
+
+
+def render_verdict(result: ProbeResult) -> str:
+    lines = ["Verdict"]
+    lines.append(f"  Stop reason           {result.stop_reason.value}")
+
+    if result.stop_reason is StopReason.FATAL_CONFIG:
+        lines.append(f"  Diagnosis             {result.fatal_message}")
+    elif result.ceiling is None:
+        lines.append(f"  No rate limit found below {result.config.max_rate:.1f} rps "
+                     "— raise --max-rate to keep looking")
+    else:
+        label = ("Converged" if result.stop_reason is StopReason.CONVERGED
+                 else "PROVISIONAL (did not converge)")
+        lines.append(f"  Result                {label}")
+        lines.append(f"  Observed ceiling      {result.ceiling:.1f} rps  "
+                     f"(mean pre-throttle peak, sd {result.ceiling_sd:.1f}, "
+                     f"{len(result.peaks)} peaks)")
+        if result.recommended is not None:
+            lines.append(
+                f"  Recommended sustained {result.recommended:.1f} rps  "
+                f"(ceiling x {result.config.safety_factor:.2f})")
+        if result.first_throttle_rate is not None:
+            lines.append(f"  First throttle at     "
+                         f"{result.first_throttle_rate:.1f} rps")
+
+    if result.pauses:
+        lines.append(f"  Retry-After honored   {len(result.pauses)}x "
+                     f"(max {max(result.pauses):.1f}s)")
+    if result.error_cuts:
+        lines.append(f"  Error-driven cuts     {result.error_cuts} "
+                     "(non-throttle failures above --error-threshold; "
+                     "these do not count toward the ceiling)")
+    if result.concurrency_limited:
+        lines.append("  WARNING               work queue backed up: the client was "
+                     "concurrency-limited, so the ceiling above is a floor on the "
+                     "true limit. Raise --max-concurrency and re-run.")
+
+    # These five buckets are exhaustive and must reconcile against
+    # total_completed — see Probe._tally's else branch.
+    lines.append(
+        f"  Requests              {result.total_sent} sent, "
+        f"{result.total_completed} completed  "
+        f"(2xx {result.total_success}, throttle {result.total_throttle}, "
+        f"5xx {result.total_server_error}, "
+        f"transport {result.total_transport_error}, "
+        f"other {result.total_other})")
+    lines.append(f"  Elapsed               {result.elapsed:.1f}s, "
+                 f"{result.connections_opened} connections opened")
+    return "\n".join(lines)
+
+
+_CSV_COLUMNS = ["interval", "target_rate", "sent", "completed", "success",
+                "throttle", "server_error", "transport_error", "p50_ms",
+                "p95_ms", "action", "new_rate", "pause", "backlog"]
+
+
+def write_csv(result: ProbeResult, path: str) -> None:
+    """Per-interval log. Never contains header values."""
+    with open(path, "w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(_CSV_COLUMNS)
+        for stats, decision in result.intervals:
+            writer.writerow([
+                stats.index, f"{stats.target_rate:.3f}", stats.sent,
+                stats.completed, stats.successes, len(stats.throttles),
+                stats.server_errors, stats.transport_errors,
+                f"{stats.latency_ms(0.50):.1f}", f"{stats.latency_ms(0.95):.1f}",
+                decision.action.value, f"{decision.rate:.3f}",
+                f"{decision.pause:.3f}", stats.backlog,
+            ])
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        config = config_from_args(args)
+        validate_config(config)
+    except ValueError as exc:
+        parser.error(str(exc))  # exits 2
+
+    if not config.quiet:
+        print(render_banner(config), file=sys.stderr)
+
+    result = Probe(config).run()
+
+    if not config.quiet:
+        print(render_table(result))
+        print()
+    print(render_verdict(result))
+
+    if config.csv_path:
+        write_csv(result, config.csv_path)
+        print(f"\nPer-interval log written to {config.csv_path}")
+    return result.exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
