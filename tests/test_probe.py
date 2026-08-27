@@ -1,7 +1,7 @@
 import dataclasses
 import unittest
 
-from rps_probe import Outcome, Probe, ProbeConfig, StopReason
+from rps_probe import Outcome, Probe, ProbeConfig, ProbeResult, StopReason
 
 BASE = ProbeConfig(url="http://example.test/x", start_rate=4.0, min_rate=1.0,
                    max_rate=64.0, interval=1.0, max_concurrency=4,
@@ -64,6 +64,33 @@ def probe(config, rule):
     transport = ScriptedTransport(rule)
     return Probe(config, transport=transport, clock=clock.time,
                  sleep=clock.sleep), transport, clock
+
+
+def make_probe_result(stop_reason):
+    """A minimal ProbeResult for pinning exit_code's mapping in isolation."""
+    return ProbeResult(
+        config=BASE,
+        intervals=[],
+        stop_reason=stop_reason,
+        elapsed=0.0,
+        total_sent=0,
+        total_completed=0,
+        total_success=0,
+        total_throttle=0,
+        total_server_error=0,
+        total_transport_error=0,
+        total_other=0,
+        peaks=[],
+        pauses=[],
+        error_cuts=0,
+        ceiling=None,
+        ceiling_sd=0.0,
+        recommended=None,
+        first_throttle_rate=None,
+        connections_opened=0,
+        concurrency_limited=False,
+        fatal_message=None,
+    )
 
 
 class StopConditionTests(unittest.TestCase):
@@ -152,8 +179,23 @@ class LifecycleTests(unittest.TestCase):
         p, _, _ = probe(BASE, rule)
         result = p.run()
         self.assertEqual(result.total_success + result.total_throttle
-                         + result.total_server_error + result.total_transport_error,
+                         + result.total_server_error + result.total_transport_error
+                         + result.total_other,
                          result.total_completed)
+
+    def test_totals_reconcile_with_unbucketed_statuses(self):
+        # 401s fall outside 2xx / throttle / 5xx / transport, so they must land
+        # in `other` rather than vanishing from the breakdown.
+        def rule(n):
+            return Outcome(status=401 if n % 2 else 200, latency=0.01)
+
+        p, _, _ = probe(BASE, rule)
+        result = p.run()
+        self.assertEqual(result.total_success + result.total_throttle
+                         + result.total_server_error + result.total_transport_error
+                         + result.total_other,
+                         result.total_completed)
+        self.assertGreater(result.total_other, 0)
 
     def test_concurrency_limited_flag(self):
         class Backed(ScriptedTransport):
@@ -173,6 +215,14 @@ class LifecycleTests(unittest.TestCase):
         result = p.run()
         self.assertGreater(len(result.pauses), 0)
         self.assertGreater(clock.now, len(result.pauses) * 3.0 - 0.001)
+
+
+class ExitCodeTests(unittest.TestCase):
+    def test_exit_code_maps_stop_reason(self):
+        self.assertEqual(make_probe_result(StopReason.CONVERGED).exit_code, 0)
+        self.assertEqual(make_probe_result(StopReason.MAX_REQUESTS).exit_code, 1)
+        self.assertEqual(make_probe_result(StopReason.MAX_SECONDS).exit_code, 1)
+        self.assertEqual(make_probe_result(StopReason.FATAL_CONFIG).exit_code, 3)
 
 
 if __name__ == "__main__":

@@ -681,6 +681,7 @@ class ProbeResult:
     total_throttle: int
     total_server_error: int
     total_transport_error: int
+    total_other: int
     peaks: list[float]
     pauses: list[float]
     error_cuts: int
@@ -719,7 +720,7 @@ class Probe:
         cfg = self.config
         records: list[tuple[IntervalStats, Decision]] = []
         totals = {"sent": 0, "completed": 0, "success": 0, "throttle": 0,
-                  "server_error": 0, "transport_error": 0}
+                  "server_error": 0, "transport_error": 0, "other": 0}
         fatal_like = 0
         fatal_message: str | None = None
         stop_reason = StopReason.MAX_SECONDS
@@ -776,6 +777,7 @@ class Probe:
             total_throttle=totals["throttle"],
             total_server_error=totals["server_error"],
             total_transport_error=totals["transport_error"],
+            total_other=totals["other"],
             peaks=list(self.controller.peaks),
             pauses=list(self.controller.pauses),
             error_cuts=self.controller.error_cuts,
@@ -800,6 +802,14 @@ class Probe:
                 totals["server_error"] += 1
             elif outcome.is_transport_error:
                 totals["transport_error"] += 1
+            else:
+                # Everything else: non-throttle 4xx (401/403/404 and friends),
+                # 3xx, anything unexpected. This branch exists so the four
+                # named buckets plus `other` always reconcile against
+                # `completed` — without it a 401 storm would increment only
+                # `completed` and the report would silently lose those
+                # responses.
+                totals["other"] += 1
 
     @staticmethod
     def _diagnose(records: list[tuple[IntervalStats, Decision]]) -> str:
