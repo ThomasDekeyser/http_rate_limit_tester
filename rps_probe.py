@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Find the maximum sustainable requests/second of one HTTP endpoint.
+
+Ramps real traffic at an increasing rate and backs off when the server answers
+429 (or 503), converging on the rate the server will actually sustain.
+
+Only point this at endpoints you are authorized to load-test.
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import sys
+import urllib.parse
+
+EXIT_CONVERGED = 0
+EXIT_NO_CONVERGENCE = 1
+EXIT_BAD_ARGS = 2
+EXIT_FATAL_CONFIG = 3
+
+
+@dataclasses.dataclass(frozen=True)
+class ProbeConfig:
+    """Everything the probe needs to run. Immutable once built."""
+
+    url: str = ""
+    method: str = "GET"
+    headers: tuple[tuple[str, str], ...] = ()
+    body: bytes | None = None
+    timeout: float = 10.0
+
+    start_rate: float = 5.0
+    min_rate: float = 1.0
+    max_rate: float = 200.0
+    beta: float = 0.5
+    alpha_fraction: float = 0.05
+    interval: float = 1.0
+    max_concurrency: int = 32
+
+    max_requests: int = 500
+    max_seconds: float = 120.0
+    tolerance: float = 0.10
+    safety_factor: float = 0.90
+    error_threshold: float = 0.10
+    max_retry_after: float = 10.0
+    convergence_peaks: int = 3
+
+    csv_path: str | None = None
+    quiet: bool = False
+
+
+def parse_header(raw: str) -> tuple[str, str]:
+    """Parse a 'Name: value' header argument."""
+    name, sep, value = raw.partition(":")
+    if not sep:
+        raise ValueError(f"header must be 'Name: value', got {raw!r}")
+    name = name.strip()
+    if not name:
+        raise ValueError(f"header name must not be empty, got {raw!r}")
+    return name, value.strip()
+
+
+def validate_config(cfg: ProbeConfig) -> None:
+    """Raise ValueError with a human-readable message for any bad setting."""
+    if cfg.url:
+        scheme = urllib.parse.urlsplit(cfg.url).scheme
+        if scheme not in ("http", "https"):
+            raise ValueError(f"url scheme must be http or https, got {scheme!r}")
+        if not urllib.parse.urlsplit(cfg.url).hostname:
+            raise ValueError("url must include a hostname")
+    if cfg.timeout <= 0:
+        raise ValueError("--timeout must be greater than 0")
+    if not 0.0 < cfg.beta < 1.0:
+        raise ValueError("--beta must be between 0 and 1 exclusive")
+    if cfg.min_rate <= 0:
+        raise ValueError("--min-rate must be greater than 0")
+    if cfg.max_rate < cfg.min_rate:
+        raise ValueError("--max-rate must be at least --min-rate")
+    if not cfg.min_rate <= cfg.start_rate <= cfg.max_rate:
+        raise ValueError("--start-rate must be between --min-rate and --max-rate")
+    if cfg.interval <= 0:
+        raise ValueError("--interval must be greater than 0")
+    if cfg.max_concurrency < 1:
+        raise ValueError("--max-concurrency must be at least 1")
+    if cfg.max_requests < 1:
+        raise ValueError("--max-requests must be at least 1")
+    if cfg.max_seconds <= 0:
+        raise ValueError("--max-seconds must be greater than 0")
+    if not 0.0 < cfg.tolerance < 1.0:
+        raise ValueError("--tolerance must be between 0 and 1 exclusive")
+    if not 0.0 < cfg.safety_factor <= 1.0:
+        raise ValueError("--safety-factor must be greater than 0 and at most 1")
+    if not 0.0 <= cfg.error_threshold <= 1.0:
+        raise ValueError("--error-threshold must be between 0 and 1")
+    if cfg.max_retry_after < 0:
+        raise ValueError("--max-retry-after must not be negative")
+    if cfg.alpha_fraction <= 0:
+        raise ValueError("--alpha-fraction must be greater than 0")
+    if cfg.convergence_peaks < 2:
+        raise ValueError("--convergence-peaks must be at least 2")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="rps_probe.py",
+        description="Find the max sustainable requests/second for one URL. "
+                    "Only use against endpoints you are authorized to test.",
+    )
+    p.add_argument("url", help="target URL")
+    p.add_argument("--method", default="GET", help="HTTP method (default GET)")
+    p.add_argument("--header", action="append", default=[], metavar="'K: V'",
+                   help="request header, repeatable")
+    p.add_argument("--data", default=None, help="request body; implies POST")
+    p.add_argument("--timeout", type=float, default=10.0, metavar="SECONDS")
+
+    p.add_argument("--start-rate", type=float, default=5.0, metavar="RPS")
+    p.add_argument("--min-rate", type=float, default=1.0, metavar="RPS")
+    p.add_argument("--max-rate", type=float, default=200.0, metavar="RPS",
+                   help="hard ceiling; the probe never schedules above this")
+    p.add_argument("--beta", type=float, default=0.5, metavar="FACTOR",
+                   help="multiplicative decrease on throttle")
+    p.add_argument("--alpha-fraction", type=float, default=0.05, metavar="FRAC",
+                   help="additive increase, as a fraction of the first throttle rate")
+    p.add_argument("--interval", type=float, default=1.0, metavar="SECONDS",
+                   help="control interval")
+    p.add_argument("--max-concurrency", type=int, default=32, metavar="N",
+                   help="worker threads")
+
+    p.add_argument("--max-requests", type=int, default=500, metavar="N")
+    p.add_argument("--max-seconds", type=float, default=120.0, metavar="SECONDS")
+    p.add_argument("--tolerance", type=float, default=0.10, metavar="FRACTION")
+    p.add_argument("--safety-factor", type=float, default=0.90, metavar="FACTOR")
+    p.add_argument("--error-threshold", type=float, default=0.10, metavar="FRACTION")
+    p.add_argument("--max-retry-after", type=float, default=10.0, metavar="SECONDS")
+    p.add_argument("--convergence-peaks", type=int, default=3, metavar="N")
+
+    p.add_argument("--csv", dest="csv_path", default=None, metavar="PATH",
+                   help="write a per-interval log")
+    p.add_argument("--quiet", action="store_true", help="print the verdict only")
+    return p
+
+
+def config_from_args(args: argparse.Namespace) -> ProbeConfig:
+    """Turn parsed arguments into a validated-shape ProbeConfig.
+
+    Raises ValueError on a malformed --header. Range checks live in
+    validate_config so they can be exercised without argparse.
+    """
+    body = args.data.encode() if args.data is not None else None
+    if body is not None and args.method.upper() == "GET":
+        method = "POST"
+    else:
+        method = args.method.upper()
+    return ProbeConfig(
+        url=args.url,
+        method=method,
+        headers=tuple(parse_header(h) for h in args.header),
+        body=body,
+        timeout=args.timeout,
+        start_rate=args.start_rate,
+        min_rate=args.min_rate,
+        max_rate=args.max_rate,
+        beta=args.beta,
+        alpha_fraction=args.alpha_fraction,
+        interval=args.interval,
+        max_concurrency=args.max_concurrency,
+        max_requests=args.max_requests,
+        max_seconds=args.max_seconds,
+        tolerance=args.tolerance,
+        safety_factor=args.safety_factor,
+        error_threshold=args.error_threshold,
+        max_retry_after=args.max_retry_after,
+        convergence_peaks=args.convergence_peaks,
+        csv_path=args.csv_path,
+        quiet=args.quiet,
+    )
