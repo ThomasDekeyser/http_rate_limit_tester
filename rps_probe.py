@@ -657,3 +657,159 @@ class Scheduler:
             self.sleep(min(0.05, remaining))
         collected.extend(self.transport.poll())
         return collected
+
+
+FATAL_PROBE_MIN = 10  # completions to see before declaring a broken target
+
+
+class StopReason(enum.Enum):
+    CONVERGED = "converged"
+    MAX_REQUESTS = "max-requests budget reached"
+    MAX_SECONDS = "max-seconds budget reached"
+    FATAL_CONFIG = "fatal configuration error"
+
+
+@dataclasses.dataclass
+class ProbeResult:
+    config: ProbeConfig
+    intervals: list[tuple[IntervalStats, Decision]]
+    stop_reason: StopReason
+    elapsed: float
+    total_sent: int
+    total_completed: int
+    total_success: int
+    total_throttle: int
+    total_server_error: int
+    total_transport_error: int
+    peaks: list[float]
+    pauses: list[float]
+    error_cuts: int
+    ceiling: float | None
+    ceiling_sd: float
+    recommended: float | None
+    first_throttle_rate: float | None
+    connections_opened: int
+    concurrency_limited: bool
+    fatal_message: str | None
+
+    @property
+    def exit_code(self) -> int:
+        if self.stop_reason is StopReason.FATAL_CONFIG:
+            return EXIT_FATAL_CONFIG
+        if self.stop_reason is StopReason.CONVERGED:
+            return EXIT_CONVERGED
+        return EXIT_NO_CONVERGENCE
+
+
+class Probe:
+    """Runs the control loop: interval, decide, check stop conditions, repeat."""
+
+    def __init__(self, config: ProbeConfig, transport=None,
+                 clock=time.monotonic, sleep=time.sleep) -> None:
+        self.config = config
+        self.clock = clock
+        self.sleep = sleep
+        self.target = Target.from_config(config)
+        self.transport = transport or ThreadedTransport(
+            self.target, size=config.max_concurrency)
+        self.scheduler = Scheduler(self.transport, clock=clock, sleep=sleep)
+        self.controller = RateController(config)
+
+    def run(self) -> ProbeResult:
+        cfg = self.config
+        records: list[tuple[IntervalStats, Decision]] = []
+        totals = {"sent": 0, "completed": 0, "success": 0, "throttle": 0,
+                  "server_error": 0, "transport_error": 0}
+        fatal_like = 0
+        fatal_message: str | None = None
+        stop_reason = StopReason.MAX_SECONDS
+        concurrency_limited = False
+        index = 0
+
+        self.transport.start()
+        started = self.clock()
+        try:
+            while True:
+                if self.clock() - started >= cfg.max_seconds:
+                    stop_reason = StopReason.MAX_SECONDS
+                    break
+                if totals["sent"] >= cfg.max_requests:
+                    stop_reason = StopReason.MAX_REQUESTS
+                    break
+
+                index += 1
+                stats = self.scheduler.run_interval(
+                    index, self.controller.rate, cfg.interval)
+                totals["sent"] += stats.sent
+                self._tally(totals, stats.outcomes)
+                fatal_like += sum(1 for o in stats.outcomes
+                                  if o.is_fatal_config or o.is_transport_error)
+                if stats.backlog > 0:
+                    concurrency_limited = True
+
+                decision = self.controller.observe(stats)
+                records.append((stats, decision))
+
+                if (totals["completed"] >= FATAL_PROBE_MIN
+                        and fatal_like == totals["completed"]):
+                    stop_reason = StopReason.FATAL_CONFIG
+                    fatal_message = self._diagnose(records)
+                    break
+                if decision.converged:
+                    stop_reason = StopReason.CONVERGED
+                    break
+                if decision.pause > 0:
+                    self.sleep(decision.pause)
+        finally:
+            late = self.scheduler.drain(cfg.timeout + 1.0)
+            self._tally(totals, late)
+            self.transport.stop()
+
+        return ProbeResult(
+            config=cfg,
+            intervals=records,
+            stop_reason=stop_reason,
+            elapsed=self.clock() - started,
+            total_sent=totals["sent"],
+            total_completed=totals["completed"],
+            total_success=totals["success"],
+            total_throttle=totals["throttle"],
+            total_server_error=totals["server_error"],
+            total_transport_error=totals["transport_error"],
+            peaks=list(self.controller.peaks),
+            pauses=list(self.controller.pauses),
+            error_cuts=self.controller.error_cuts,
+            ceiling=self.controller.ceiling(),
+            ceiling_sd=self.controller.ceiling_sd(),
+            recommended=self.controller.recommended(),
+            first_throttle_rate=self.controller.first_throttle_rate,
+            connections_opened=getattr(self.transport, "connections_opened", 0),
+            concurrency_limited=concurrency_limited,
+            fatal_message=fatal_message,
+        )
+
+    @staticmethod
+    def _tally(totals: dict[str, int], outcomes) -> None:
+        for outcome in outcomes:
+            totals["completed"] += 1
+            if outcome.is_success:
+                totals["success"] += 1
+            elif outcome.is_throttle:
+                totals["throttle"] += 1
+            elif outcome.is_server_error:
+                totals["server_error"] += 1
+            elif outcome.is_transport_error:
+                totals["transport_error"] += 1
+
+    @staticmethod
+    def _diagnose(records: list[tuple[IntervalStats, Decision]]) -> str:
+        statuses: dict[str, int] = {}
+        for stats, _ in records:
+            for outcome in stats.outcomes:
+                key = str(outcome.status) if outcome.status else (
+                    outcome.error or "transport error")
+                statuses[key] = statuses.get(key, 0) + 1
+        summary = ", ".join(f"{key} x{count}" for key, count in
+                            sorted(statuses.items(), key=lambda kv: -kv[1]))
+        return ("every request failed before any rate limit was observed "
+                f"({summary}) — check the URL, method, and auth headers")
