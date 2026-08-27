@@ -107,7 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
                     "Only use against endpoints you are authorized to test.",
     )
     p.add_argument("url", help="target URL")
-    p.add_argument("--method", default="GET", help="HTTP method (default GET)")
+    p.add_argument("--method", default=None, help="HTTP method (default GET)")
     p.add_argument("--header", action="append", default=[], metavar="'K: V'",
                    help="request header, repeatable")
     p.add_argument("--data", default=None, help="request body; implies POST")
@@ -147,10 +147,10 @@ def config_from_args(args: argparse.Namespace) -> ProbeConfig:
     validate_config so they can be exercised without argparse.
     """
     body = args.data.encode() if args.data is not None else None
-    if body is not None and args.method.upper() == "GET":
-        method = "POST"
-    else:
+    if args.method is not None:
         method = args.method.upper()
+    else:
+        method = "POST" if body is not None else "GET"
     return ProbeConfig(
         url=args.url,
         method=method,

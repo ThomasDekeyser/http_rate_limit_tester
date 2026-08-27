@@ -79,7 +79,7 @@ class ParserTests(unittest.TestCase):
     def test_url_is_required_and_defaults_to_get(self):
         args = build_parser().parse_args(["https://example.test/x"])
         self.assertEqual(args.url, "https://example.test/x")
-        self.assertEqual(args.method, "GET")
+        self.assertEqual(config_from_args(args).method, "GET")
 
     def test_data_implies_post(self):
         args = build_parser().parse_args(["https://example.test/x", "--data", "{}"])
@@ -91,6 +91,13 @@ class ParserTests(unittest.TestCase):
         args = build_parser().parse_args(
             ["https://example.test/x", "--data", "{}", "--method", "PUT"])
         self.assertEqual(config_from_args(args).method, "PUT")
+
+    def test_explicit_get_survives_data(self):
+        args = build_parser().parse_args(
+            ["https://example.test/x", "--data", "{}", "--method", "GET"])
+        cfg = config_from_args(args)
+        self.assertEqual(cfg.method, "GET")
+        self.assertEqual(cfg.body, b"{}")
 
     def test_repeated_headers_collected(self):
         args = build_parser().parse_args(
