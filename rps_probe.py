@@ -13,9 +13,13 @@ import dataclasses
 import datetime
 import email.utils
 import enum
+import http.client
 import math
+import queue
 import statistics
 import sys
+import threading
+import time
 import urllib.parse
 
 EXIT_CONVERGED = 0
@@ -431,3 +435,154 @@ class RateController:
 
     def _clamp(self, rate: float) -> float:
         return max(self.config.min_rate, min(self.config.max_rate, rate))
+
+
+_STOP = object()  # sentinel that tells a worker to exit
+
+
+@dataclasses.dataclass(frozen=True)
+class Target:
+    """An immutable request spec plus the two operations to perform it."""
+
+    url: str
+    method: str
+    headers: tuple[tuple[str, str], ...]
+    body: bytes | None
+    timeout: float
+
+    @classmethod
+    def from_config(cls, config: ProbeConfig) -> Target:
+        return cls(url=config.url, method=config.method, headers=config.headers,
+                   body=config.body, timeout=config.timeout)
+
+    @property
+    def request_path(self) -> str:
+        parts = urllib.parse.urlsplit(self.url)
+        return urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
+
+    def connect(self) -> http.client.HTTPConnection:
+        parts = urllib.parse.urlsplit(self.url)
+        if parts.scheme == "https":
+            return http.client.HTTPSConnection(
+                parts.hostname, parts.port or 443, timeout=self.timeout)
+        return http.client.HTTPConnection(
+            parts.hostname, parts.port or 80, timeout=self.timeout)
+
+    def issue(self, conn: http.client.HTTPConnection) -> Outcome:
+        """Perform one request on an existing connection.
+
+        Never raises: any failure becomes a transport-error Outcome, because the
+        caller needs a measurement for every attempt.
+        """
+        started = time.monotonic()
+        try:
+            conn.request(self.method, self.request_path, body=self.body,
+                         headers=dict(self.headers))
+            response = conn.getresponse()
+            response.read()  # must drain the body or keep-alive breaks
+            return Outcome(
+                status=response.status,
+                latency=time.monotonic() - started,
+                retry_after=parse_retry_after(response.getheader("Retry-After")),
+            )
+        except Exception as exc:  # socket, timeout, protocol — all the same to us
+            return Outcome(status=None, latency=time.monotonic() - started,
+                           error=f"{type(exc).__name__}: {exc}")
+
+
+class Worker(threading.Thread):
+    """One thread, one keep-alive connection, reused for every request."""
+
+    def __init__(self, target: Target, work_q: queue.Queue,
+                 result_q: queue.Queue) -> None:
+        super().__init__(daemon=True)
+        self.target = target
+        self.work_q = work_q
+        self.result_q = result_q
+        self.conn: http.client.HTTPConnection | None = None
+        self.connections_opened = 0
+
+    def run(self) -> None:
+        while True:
+            item = self.work_q.get()
+            if item is _STOP:
+                self._reset()
+                return
+            self.result_q.put(self._perform())
+
+    def _perform(self) -> Outcome:
+        if self.conn is None:
+            try:
+                self.conn = self.target.connect()
+                self.connections_opened += 1
+            except Exception as exc:
+                self.conn = None
+                return Outcome(status=None, latency=0.0,
+                               error=f"{type(exc).__name__}: {exc}")
+        outcome = self.target.issue(self.conn)
+        if outcome.is_transport_error:
+            self._reset()  # a broken connection cannot be reused
+        return outcome
+
+    def _reset(self) -> None:
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+        self.conn = None
+
+
+class ThreadedTransport:
+    """A fixed pool of keep-alive workers behind a submit/poll interface.
+
+    The pool size is a hard concurrency cap. When the offered rate exceeds what
+    the pool can carry, work backs up in the queue and `backlog()` reports it —
+    which is how the probe knows its answer is a floor rather than a limit.
+    """
+
+    def __init__(self, target: Target, size: int) -> None:
+        self.target = target
+        self.size = size
+        self.work_q: queue.Queue = queue.Queue()
+        self.result_q: queue.Queue = queue.Queue()
+        self.workers: list[Worker] = []
+        self._submitted = 0
+        self._received = 0
+
+    def start(self) -> None:
+        self.workers = [Worker(self.target, self.work_q, self.result_q)
+                        for _ in range(self.size)]
+        for worker in self.workers:
+            worker.start()
+
+    def submit(self) -> None:
+        self._submitted += 1
+        self.work_q.put(None)
+
+    def poll(self) -> list[Outcome]:
+        """Non-blocking drain of everything that has completed so far."""
+        collected = []
+        while True:
+            try:
+                collected.append(self.result_q.get_nowait())
+            except queue.Empty:
+                break
+        self._received += len(collected)
+        return collected
+
+    def outstanding(self) -> int:
+        return self._submitted - self._received
+
+    def backlog(self) -> int:
+        return self.work_q.qsize()
+
+    @property
+    def connections_opened(self) -> int:
+        return sum(w.connections_opened for w in self.workers)
+
+    def stop(self) -> None:
+        for _ in self.workers:
+            self.work_q.put(_STOP)
+        for worker in self.workers:
+            worker.join(timeout=self.target.timeout + 2.0)
