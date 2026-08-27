@@ -87,6 +87,13 @@ class ValidateConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "safety-factor"):
             validate_config(ProbeConfig(safety_factor=1.5))
 
+    def test_rejects_control_characters_in_header_values(self):
+        cfg = ProbeConfig(url="http://example.test/x",
+                          headers=(("Authorization", "Bearer abc\rdef"),))
+        with self.assertRaises(ValueError) as caught:
+            validate_config(cfg)
+        self.assertNotIn("abc", str(caught.exception))
+
 
 class ParserTests(unittest.TestCase):
     def test_url_is_required_and_defaults_to_get(self):

@@ -105,6 +105,17 @@ def validate_config(cfg: ProbeConfig) -> None:
             raise ValueError("url must include a hostname")
     if cfg.timeout <= 0:
         raise ValueError("--timeout must be greater than 0")
+    for name, value in cfg.headers:
+        if _ILLEGAL_HEADER_CHARS.search(name):
+            raise ValueError(
+                "a header name contains a carriage return, newline or NUL and "
+                "cannot be sent (the text is not echoed here in case it is a "
+                "credential)")
+        if _ILLEGAL_HEADER_CHARS.search(value):
+            raise ValueError(
+                f"the value for header {name!r} contains a carriage return, "
+                "newline or NUL and cannot be sent (the value is not echoed "
+                "here because it may be a credential)")
     if not 0.0 < cfg.beta < 1.0:
         raise ValueError("--beta must be between 0 and 1 exclusive")
     if cfg.min_rate <= 0:
@@ -872,12 +883,17 @@ _TABLE_HEADER = ("interval  target  sent  done   2xx  429  err  "
 
 
 def scrub_header_values(text: str, headers: tuple[tuple[str, str], ...]) -> str:
-    """Replace any configured header value found in `text` with a placeholder.
+    """Replace any configured header value appearing verbatim in `text`.
 
-    A backstop for the display layer: `fatal_message` is assembled from
-    exception strings, and libraries do embed offending header values in them.
-    Layer-1 validation closes the known route, but this makes the rendering
-    layer safe by construction rather than by assumption.
+    A last-ditch guard for the display layer, not a complete one: it matches
+    only unescaped, byte-for-byte occurrences. An exception that renders a
+    value through repr() escapes control characters (a CR becomes the two
+    characters '\\' and 'r'), and this function will not match that form.
+
+    The real protection is upstream — parse_header and validate_config reject
+    control characters, so no such value reaches http.client in the first
+    place. This exists to catch a valid-but-secret value that some other
+    exception embeds verbatim.
     """
     for _, value in headers:
         if value:
