@@ -354,7 +354,7 @@ class IntervalStats:
 class Action(enum.Enum):
     """What the controller did at an interval boundary."""
 
-    SLOW_START = "slow-start x2"
+    SLOW_START = "slow-start x1.5"
     INCREASE = "increase +alpha"
     THROTTLE_CUT = "throttle -> cut"
     ERROR_CUT = "errors -> cut"
@@ -423,7 +423,7 @@ class RateController:
             return Decision(self.rate, action, pause, self._converged())
 
         if self.phase is Phase.SLOW_START:
-            self.rate = self._clamp(self.rate * 2.0)
+            self.rate = self._clamp(self.rate * 1.5)
             return Decision(self.rate, Action.SLOW_START, 0.0, self._converged())
 
         self.rate = self._clamp(self.rate + (self.alpha or 1.0))
@@ -641,6 +641,62 @@ class ThreadedTransport:
             self.work_q.put(_STOP)
         for worker in self.workers:
             worker.join(timeout=self.target.timeout + 2.0)
+
+
+class SimulatedTransport:
+    """In-process transport backed by a token bucket on an injected clock.
+
+    Exists so the control loop's accuracy can be tested deterministically,
+    with no sockets and no real time. Not used by the CLI.
+    """
+
+    def __init__(self, rate_limit: float | None, burst: float | None = None,
+                 latency: float = 0.02, clock=time.monotonic) -> None:
+        self.rate_limit = rate_limit
+        self.capacity = burst if burst is not None else max(1.0, rate_limit or 1.0)
+        self.tokens = self.capacity
+        self.latency = latency
+        self.clock = clock
+        self.updated = clock()
+        self.pending: list[Outcome] = []
+        self.submitted = 0
+        self._received = 0
+        self.connections_opened = 0
+
+    def start(self) -> None:
+        self.updated = self.clock()
+
+    def submit(self) -> None:
+        self.submitted += 1
+        self.pending.append(self._respond())
+
+    def poll(self) -> list[Outcome]:
+        ready, self.pending = self.pending, []
+        self._received += len(ready)
+        return ready
+
+    def outstanding(self) -> int:
+        return self.submitted - self._received - len(self.pending)
+
+    def backlog(self) -> int:
+        return 0
+
+    def stop(self) -> None:
+        pass
+
+    def _respond(self) -> Outcome:
+        if self.rate_limit is None:
+            return Outcome(status=200, latency=self.latency)
+        now = self.clock()
+        self.tokens = min(self.capacity,
+                          self.tokens + (now - self.updated) * self.rate_limit)
+        self.updated = now
+        if self.tokens >= 1.0:
+            self.tokens -= 1.0
+            return Outcome(status=200, latency=self.latency)
+        wait = (1.0 - self.tokens) / self.rate_limit
+        return Outcome(status=429, latency=self.latency,
+                       retry_after=max(1.0, round(wait)))
 
 
 class Scheduler:

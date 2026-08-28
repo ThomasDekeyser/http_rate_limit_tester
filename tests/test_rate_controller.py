@@ -34,14 +34,14 @@ class SlowStartTests(unittest.TestCase):
         self.assertEqual(RateController(CFG).rate, 10.0)
         self.assertIs(RateController(CFG).phase, Phase.SLOW_START)
 
-    def test_clean_interval_doubles(self):
+    def test_clean_interval_grows_by_the_slow_start_factor(self):
         c = RateController(CFG)
         d = c.observe(stats(10.0, ok=10))
-        self.assertEqual(d.rate, 20.0)
+        self.assertEqual(d.rate, 15.0)
         self.assertIs(d.action, Action.SLOW_START)
-        self.assertEqual(c.rate, 20.0)
+        self.assertEqual(c.rate, 15.0)
 
-    def test_doubling_stops_at_max_rate(self):
+    def test_slow_start_growth_stops_at_max_rate(self):
         c = RateController(dataclasses_replace(CFG, start_rate=150.0))
         d = c.observe(stats(150.0, ok=10))
         self.assertEqual(d.rate, 200.0)
@@ -109,7 +109,7 @@ class ErrorSignalTests(unittest.TestCase):
         c = RateController(CFG)
         d = c.observe(stats(10.0, ok=95, server_error=5))  # 5% < 10%
         self.assertIs(d.action, Action.SLOW_START)
-        self.assertEqual(d.rate, 20.0)
+        self.assertEqual(d.rate, 15.0)
 
     def test_errors_above_threshold_cut_the_rate(self):
         c = RateController(CFG)
